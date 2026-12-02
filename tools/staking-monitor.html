@@ -74,6 +74,8 @@ dd small, td small { color: var(--muted); font-size: 11px; }
 td small { display: block; }
 .section { display: grid; gap: 6px; }
 summary { cursor: pointer; font-size: 12.5px; }
+th[data-sort] { cursor: pointer; }
+th[data-sort].sorted { color: var(--fg); }
 details[open] summary { margin-bottom: 6px; }
 .tag { font-family: var(--font-data); font-size: 11px; color: var(--muted); overflow-wrap: anywhere; }
 .table-wrap { overflow-x: auto; scrollbar-color: var(--line) transparent; }
@@ -138,7 +140,7 @@ a.addr:hover { text-decoration: underline; }
 
 <script type="module">
 // Bump the version whenever the JS changes, so browsers don't pair new HTML with a cached old JS.
-import { Monitor, NETWORKS, YEAR_MS, fmtAge, nextSetStage, phaseText, worst } from "./staking-monitor.js?v=8";
+import { Monitor, NETWORKS, YEAR_MS, fmtAge, nextSetStage, phaseText, worst } from "./staking-monitor.js?v=9";
 
 const $ = (id) => document.getElementById(id);
 const esc = (v) => String(v ?? "").replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" })[c]);
@@ -156,6 +158,10 @@ let monitor = null;
 let generation = 0;
 let busy = false;
 let timer = null;
+let lastSnap = null;
+// Validator set tables: sort column and which ones are expanded, kept across refreshes.
+let setSort = "total";
+const openSets = new Set();
 let token = { decimals: 10, symbol: "" };
 
 const units = (planck) => (planck === undefined || planck === null ? undefined : Number(planck) / 10 ** token.decimals);
@@ -164,6 +170,7 @@ const tok = (planck, digits = 2) => {
   return v === undefined ? "–" : `${v.toLocaleString("en-US", { maximumFractionDigits: digits })} ${esc(token.symbol)}`;
 };
 const addr = (a) => `<a class="addr" href="${NETWORKS[netKey].subscan}/account/${esc(a)}" target="_blank" rel="noopener">${esc(a)}</a>`;
+const shortAddr = (a) => `<a class="addr" href="${NETWORKS[netKey].subscan}/account/${esc(a)}" target="_blank" rel="noopener" title="${esc(a)}">${esc(a.slice(0, 6))}…${esc(a.slice(-6))}</a>`;
 const block = (n) => (n === undefined ? "–" : `<a class="addr" href="${NETWORKS[netKey].subscan}/block/${n}" target="_blank" rel="noopener">#${num(n)}</a>`);
 const score = (s) => (s ? `${tok(s.minimal_stake, 0)}<small> min, ${tok(s.sum_stake, 0)} sum</small>` : "none");
 const dl = (rows) => `<dl>${rows.map(([k, v]) => `<dt>${k}</dt><dd>${v}</dd>`).join("")}</dl>`;
@@ -211,21 +218,24 @@ function eventText(ev) {
   }
 }
 
-// Validators of an upcoming set against the active era: joining ones first, then by total.
-function setSection(title, list, snap) {
+// Validators of an upcoming set against the active era.
+function setSection(key, title, list, snap) {
   if (!list?.length) return "";
   const active = snap.era.activeSet;
   const next = new Set(list.map((v) => v.who));
   const joining = list.filter((v) => !active.has(v.who));
   const leaving = [...active].filter(([who]) => !next.has(who));
-  const sorted = [...list].sort((a, b) => Number(active.has(a.who)) - Number(active.has(b.who)) || Number(b.total - a.total));
-  const rows = sorted.map((v) => `<tr><td>${addr(v.who)}${active.has(v.who) ? "" : "<small>joining</small>"}</td>
+  const by = (k) => (a, b) => Number(b[k]) - Number(a[k]);
+  const sorted = [...list].sort(by(setSort));
+  const leavingSorted = leaving.map(([who, v]) => ({ who, ...v })).sort(by(setSort === "nominators" ? "total" : setSort));
+  const th = (k, label) => `<th class="num${setSort === k ? " sorted" : ""}" data-sort="${k}">${label}${setSort === k ? " ↓" : ""}</th>`;
+  const rows = sorted.map((v) => `<tr><td>${shortAddr(v.who)}${active.has(v.who) ? "" : "<small>joining</small>"}</td>
     <td class="num">${tok(v.total, 0)}</td><td class="num">${tok(v.own, 0)}</td><td class="num">${num(v.nominators)}</td></tr>`).join("");
-  const left = leaving.map(([who, v]) => `<tr><td>${addr(who)}</td><td class="num">${tok(v.total, 0)}</td><td class="num">${tok(v.own, 0)}</td></tr>`).join("");
+  const left = leavingSorted.map((v) => `<tr><td>${shortAddr(v.who)}</td><td class="num">${tok(v.total, 0)}</td><td class="num">${tok(v.own, 0)}</td></tr>`).join("");
   return `<div class="section"><h3>${title}</h3>
-    <details><summary>${num(list.length)} validators, ${num(joining.length)} joining, ${num(leaving.length)} leaving</summary>
-    <div class="table-wrap"><table><thead><tr><th>Validator</th><th class="num">Total</th><th class="num">Own</th><th class="num">Nominators</th></tr></thead><tbody>${rows}</tbody></table></div>
-    ${leaving.length ? `<h3>Leaving after era ${snap.era.active}</h3><div class="table-wrap"><table><thead><tr><th>Validator</th><th class="num">Total</th><th class="num">Own</th></tr></thead><tbody>${left}</tbody></table></div>` : ""}
+    <details data-set="${key}"${openSets.has(key) ? " open" : ""}><summary>${num(list.length)} validators, ${num(joining.length)} joining, ${num(leaving.length)} leaving</summary>
+    <div class="table-wrap"><table><thead><tr><th>Validator</th>${th("total", "Total")}${th("own", "Own")}${th("nominators", "Nominators")}</tr></thead><tbody>${rows}</tbody></table></div>
+    ${leaving.length ? `<h3>Leaving after era ${snap.era.active}</h3><div class="table-wrap"><table><thead><tr><th>Validator</th>${th("total", "Total")}${th("own", "Own")}</tr></thead><tbody>${left}</tbody></table></div>` : ""}
     </details></div>`;
 }
 
@@ -242,7 +252,7 @@ function renderPlanned(snap) {
   ];
   const evs = c.error ? `<p class="err-text">${esc(c.error)}</p>`
     : `<ul class="evs">${c.events.map((ev) => `<li>${esc(ev.pallet)}.${esc(ev.name)} <span class="tag">${eventText(ev)}</span></li>`).join("")}</ul>`;
-  const set = snap.plannedSet.error ? `<p class="err-text">${esc(snap.plannedSet.error)}</p>` : setSection(`ErasStakersOverview ${e.planned}`, snap.plannedSet, snap);
+  const set = snap.plannedSet.error ? `<p class="err-text">${esc(snap.plannedSet.error)}</p>` : setSection("planned", `ErasStakersOverview ${e.planned}`, snap.plannedSet, snap);
   $("planned").innerHTML = `${head("Planned era")}${dl(rows)}${set}
     <div class="section"><h3>Era ${c.era ?? e.active} start ${c.n ? block(c.n) : ""}</h3>${evs}</div>`;
 }
@@ -295,7 +305,7 @@ function renderElection(snap) {
   ];
   $("election").innerHTML = `${head(`Election round ${el.round}`)}${dl(rows)}
     <div class="section"><h3>Signed submissions</h3>${submissionsTable(el.submissions, false)}</div>
-    ${setSection("Queued solution", el.winners, snap)}`;
+    ${setSection("queued", "Queued solution", el.winners, snap)}`;
 }
 
 function renderLastRound(snap) {
@@ -435,6 +445,7 @@ function renderLegacy(snap, is) {
 }
 
 function render(snap) {
+  lastSnap = snap;
   token = snap.token;
   renderChecks(snap);
   renderEra(snap);
@@ -502,6 +513,17 @@ $("refresh").addEventListener("click", refresh);
 $("auto").addEventListener("change", schedule);
 $("interval").addEventListener("change", schedule);
 $("eras").addEventListener("change", refresh);
+document.addEventListener("toggle", (ev) => {
+  const key = ev.target.dataset?.set;
+  if (key) ev.target.open ? openSets.add(key) : openSets.delete(key);
+}, true);
+document.addEventListener("click", (ev) => {
+  const k = ev.target.closest("th[data-sort]")?.dataset.sort;
+  if (!k || !lastSnap) return;
+  setSort = k;
+  renderPlanned(lastSnap);
+  renderElection(lastSnap);
+});
 selectNetwork(netKey);
 </script>
 </body>

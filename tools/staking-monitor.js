@@ -252,14 +252,15 @@ export class Monitor {
     const safe = (p) => p.catch((e) => ({ error: errText(e) }));
     const era = await this.readEra();
     const relay = await safe(relayHead.then(() => this.readRelay(era)));
-    const [election, lastRound, change, rewards, issuance] = await Promise.all([
+    const [election, lastRound, change, rewards, issuance, plannedSet] = await Promise.all([
       safe(this.readElection()),
       safe(this.readLastRound()),
       safe(this.readEraChange(era.active, era.start)),
       safe(this.readRewards(era, eras, token)),
       safe(ah.has("Dap") ? this.readDap(era, token) : this.readLegacyPayout(era)),
+      safe(this.readPlannedSet(era)),
     ]);
-    const snap = { network: this.network.label, at: Date.now(), token, era, relay, election, lastRound, change, rewards, issuance };
+    const snap = { network: this.network.label, at: Date.now(), token, era, relay, election, lastRound, change, rewards, issuance, plannedSet };
     snap.checks = checks(snap);
     return snap;
   }
@@ -300,6 +301,7 @@ export class Monitor {
       totalStake,
       points: { total: points?.total ?? 0, count: points?.individual?.length ?? 0 },
       elected: overview?.length,
+      activeSet: new Map((overview ?? []).map((x) => [x.keyArgs[1], { total: x.value.total, own: x.value.own }])),
       ownStake: overview?.reduce((s, e) => s + e.value.own, 0n),
       outgoing: outgoing ? { id: outgoing[0].id, count: outgoing[0].new_validator_set.length, retries: outgoing[1] } : undefined,
       lastReport,
@@ -341,6 +343,31 @@ export class Monitor {
     };
   }
 
+  // Exposures of the planned era, once the election is exported: phase back to Off and
+  // NextElectionPage cleared.
+  async readPlannedSet(era) {
+    if (era.planned <= era.active || era.nextElectionPage !== undefined) return [];
+    if ((await this.ah.q("MultiBlockElection.CurrentPhase")).type !== "Off") return [];
+    return this.cached(`planned:${era.planned}`, async () => ((await this.ah.entries("Staking.ErasStakersOverview", era.planned)) ?? [])
+      .map((x) => ({ who: x.keyArgs[1], total: x.value.total, own: x.value.own, nominators: x.value.nominator_count })));
+  }
+
+  // Winners of the valid queued solution: QueuedValidVariant selects QueuedSolutionX or Y.
+  async readQueuedSet(round) {
+    const ah = this.ah;
+    const variant = await ah.q("MultiBlockElectionVerifier.QueuedValidVariant", round);
+    const pages = (await ah.entries(`MultiBlockElectionVerifier.QueuedSolution${variant.type}`, round)) ?? [];
+    // Each page holds the supports from its voter page, so a winner can appear on several pages.
+    const winners = new Map();
+    for (const [who, { total, voters }] of pages.flatMap((x) => x.value)) {
+      const w = winners.get(who) ?? { who, total: 0n, own: 0n, nominators: 0 };
+      w.total += total;
+      for (const [voter, stake] of voters) voter === who ? (w.own += stake) : w.nominators++;
+      winners.set(who, w);
+    }
+    return [...winners.values()];
+  }
+
   async readElection() {
     const ah = this.ah;
     const q = (p, ...a) => ah.q(p, ...a);
@@ -355,6 +382,7 @@ export class Monitor {
         ah.constant("MultiBlockElection.Pages"), ah.constant("MultiBlockElection.SignedPhase"),
         ah.constant("MultiBlockElection.SignedValidationPhase"), ah.constant("MultiBlockElection.UnsignedPhase"),
       ]);
+    const winners = queued ? await this.readQueuedSet(round) : [];
     const submissions = await Promise.all(
       [...(sorted ?? [])].reverse().map(async ([who, score]) => {
         const meta = await q("MultiBlockElectionSigned.SubmissionMetadataStorage", round, who);
@@ -368,6 +396,7 @@ export class Monitor {
       minimum,
       status: status?.type === "Ongoing" ? `Ongoing(${status.value})` : status?.type,
       queued,
+      winners,
       submissions,
       invulnerables: invulnerables ?? [],
       unpaid: unpaid ?? [],

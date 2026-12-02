@@ -73,6 +73,8 @@ dd { margin: 0; font-family: var(--font-data); text-align: right; overflow-wrap:
 dd small, td small { color: var(--muted); font-size: 11px; }
 td small { display: block; }
 .section { display: grid; gap: 6px; }
+summary { cursor: pointer; font-size: 12.5px; }
+details[open] summary { margin-bottom: 6px; }
 .tag { font-family: var(--font-data); font-size: 11px; color: var(--muted); overflow-wrap: anywhere; }
 .table-wrap { overflow-x: auto; scrollbar-color: var(--line) transparent; }
 table { border-collapse: collapse; width: 100%; font-variant-numeric: tabular-nums; }
@@ -136,7 +138,7 @@ a.addr:hover { text-decoration: underline; }
 
 <script type="module">
 // Bump the version whenever the JS changes, so browsers don't pair new HTML with a cached old JS.
-import { Monitor, NETWORKS, YEAR_MS, fmtAge, nextSetStage, phaseText, worst } from "./staking-monitor.js?v=7";
+import { Monitor, NETWORKS, YEAR_MS, fmtAge, nextSetStage, phaseText, worst } from "./staking-monitor.js?v=8";
 
 const $ = (id) => document.getElementById(id);
 const esc = (v) => String(v ?? "").replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" })[c]);
@@ -209,6 +211,24 @@ function eventText(ev) {
   }
 }
 
+// Validators of an upcoming set against the active era: joining ones first, then by total.
+function setSection(title, list, snap) {
+  if (!list?.length) return "";
+  const active = snap.era.activeSet;
+  const next = new Set(list.map((v) => v.who));
+  const joining = list.filter((v) => !active.has(v.who));
+  const leaving = [...active].filter(([who]) => !next.has(who));
+  const sorted = [...list].sort((a, b) => Number(active.has(a.who)) - Number(active.has(b.who)) || Number(b.total - a.total));
+  const rows = sorted.map((v) => `<tr><td>${addr(v.who)}${active.has(v.who) ? "" : "<small>joining</small>"}</td>
+    <td class="num">${tok(v.total, 0)}</td><td class="num">${tok(v.own, 0)}</td><td class="num">${num(v.nominators)}</td></tr>`).join("");
+  const left = leaving.map(([who, v]) => `<tr><td>${addr(who)}</td><td class="num">${tok(v.total, 0)}</td><td class="num">${tok(v.own, 0)}</td></tr>`).join("");
+  return `<div class="section"><h3>${title}</h3>
+    <details><summary>${num(list.length)} validators, ${num(joining.length)} joining, ${num(leaving.length)} leaving</summary>
+    <div class="table-wrap"><table><thead><tr><th>Validator</th><th class="num">Total</th><th class="num">Own</th><th class="num">Nominators</th></tr></thead><tbody>${rows}</tbody></table></div>
+    ${leaving.length ? `<h3>Leaving after era ${snap.era.active}</h3><div class="table-wrap"><table><thead><tr><th>Validator</th><th class="num">Total</th><th class="num">Own</th></tr></thead><tbody>${left}</tbody></table></div>` : ""}
+    </details></div>`;
+}
+
 function renderPlanned(snap) {
   const { era: e, change: c } = snap;
   const planned = e.planned > e.active;
@@ -222,7 +242,8 @@ function renderPlanned(snap) {
   ];
   const evs = c.error ? `<p class="err-text">${esc(c.error)}</p>`
     : `<ul class="evs">${c.events.map((ev) => `<li>${esc(ev.pallet)}.${esc(ev.name)} <span class="tag">${eventText(ev)}</span></li>`).join("")}</ul>`;
-  $("planned").innerHTML = `${head("Planned era")}${dl(rows)}
+  const set = snap.plannedSet.error ? `<p class="err-text">${esc(snap.plannedSet.error)}</p>` : setSection(`ErasStakersOverview ${e.planned}`, snap.plannedSet, snap);
+  $("planned").innerHTML = `${head("Planned era")}${dl(rows)}${set}
     <div class="section"><h3>Era ${c.era ?? e.active} start ${c.n ? block(c.n) : ""}</h3>${evs}</div>`;
 }
 
@@ -273,7 +294,8 @@ function renderElection(snap) {
     ["Block time", `${(el.msPerBlock / 1000).toFixed(2)} s`],
   ];
   $("election").innerHTML = `${head(`Election round ${el.round}`)}${dl(rows)}
-    <div class="section"><h3>Signed submissions</h3>${submissionsTable(el.submissions, false)}</div>`;
+    <div class="section"><h3>Signed submissions</h3>${submissionsTable(el.submissions, false)}</div>
+    ${setSection("Queued solution", el.winners, snap)}`;
 }
 
 function renderLastRound(snap) {

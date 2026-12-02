@@ -175,8 +175,9 @@ For one era:
 - `pot` is the staker pot, `budget` the incentive budget and `ops` the operational_costs budget, all
   in DOT per era.
 - `own` is the validator's self-stake share of its exposure.
-- `w` is the validator's incentive weight divided by the mean weight. In era 2364 the 10th
-  percentile was 0.63 and the 90th was 1.37. The default is 1.
+- `w` is the validator's incentive weight divided by the mean weight. In era 2371, 37% of
+  validators were at 0.64 (~10k DOT self-stake), 14% at 1.10 (30k DOT, the optimum) and 35% at
+  1.38 (100k DOT or more, the cap). The default is 1.
 
 Then one era point is worth `(pot + w·budget + ops) / P` gross and `(pot·own + w·budget + ops) / P`
 in validator earnings. A month is the era amount times the eras per month, 30 by default.

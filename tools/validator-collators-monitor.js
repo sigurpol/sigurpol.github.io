@@ -13,7 +13,7 @@ export const NETWORKS = {
     chains: [
       { key: "asset-hub", name: "Asset Hub", para: 1000, url: "wss://westend-asset-hub-rpc.polkadot.io" },
       { key: "people", name: "People", para: 1004, url: "wss://westend-people-rpc.polkadot.io" },
-      { key: "bulletin", name: "Bulletin", para: 2487, url: "wss://westend-bulletin-rpc.polkadot.io" },
+      { key: "bulletin", name: "Bulletin", para: 1010, url: "wss://westend-bulletin-rpc.polkadot.io" },
     ],
   },
   polkadot: {
@@ -138,12 +138,13 @@ class Chain {
     const best = this.best.number;
     if ((await this.timestamp(best)) < ts) return best + 1;
     if (this.msPerBlock === null) {
-      this.msPerBlock = ((await this.timestamp(best)) - (await this.timestamp(best - 1000))) / 1000;
+      const from = Math.max(best - 1000, 1);
+      this.msPerBlock = ((await this.timestamp(best)) - (await this.timestamp(from))) / (best - from);
     }
     const guess = best - Math.round(((await this.timestamp(best)) - ts) / this.msPerBlock);
     let lo = Math.max(guess - 20, 1);
-    let hi = Math.min(guess + 20, best);
-    while ((await this.timestamp(lo)) > ts) lo = Math.max(lo - 500, 1);
+    let hi = Math.min(Math.max(guess + 20, lo), best);
+    while (lo > 1 && (await this.timestamp(lo)) > ts) lo = Math.max(lo - 500, 1);
     while (hi < best && (await this.timestamp(hi)) < ts) hi = Math.min(hi + 500, best);
     while (lo < hi) {
       const mid = Math.floor((lo + hi) / 2);

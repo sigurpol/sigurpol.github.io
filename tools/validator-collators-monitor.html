@@ -136,7 +136,7 @@ a.addr:hover { text-decoration: underline; }
 
 <script type="module">
 // Bump the version whenever the JS changes, so browsers don't pair new HTML with a cached old JS.
-import { Monitor, NETWORKS, overall, fmtAge, toSs58 } from "./validator-collators-monitor.js?v=3";
+import { Monitor, NETWORKS, overall, fmtAge, toSs58 } from "./validator-collators-monitor.js?v=4";
 
 const $ = (id) => document.getElementById(id);
 const esc = (v) => String(v ?? "").replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" })[c]);
@@ -182,8 +182,9 @@ function renderHealth(snap) {
 function reportCell(r) {
   if (r.kind === "rotation") return `Skipped<small>session rotation, counts go with the next report</small>`;
   if (r.kind === "none") return `No report<small>nothing authored, or the report did not fit</small>`;
-  if (r.kind === "BlocksReportFailed") return `BlocksReportFailed<small>kept ${r.value.kept}, dropped ${r.value.dropped}</small>`;
-  return `BlocksReported<small>${r.value.reported} of ${r.value.authors} authors</small>`;
+  const early = r.early ? " (early)" : "";
+  if (r.kind === "BlocksReportFailed") return `BlocksReportFailed${early}<small>kept ${r.value.kept}, dropped ${r.value.dropped}</small>`;
+  return `BlocksReported${early}<small>${r.value.reported} of ${r.value.authors} authors</small>`;
 }
 
 function creditCell(r, self) {
@@ -194,7 +195,7 @@ function creditCell(r, self) {
   if (c.status === "unknown") return `<small>Asset Hub unreachable</small>`;
   if (c.status === "pending") return `Pending<small>not seen yet from #${c.from}</small>`;
   if (c.status === "missing") return self ? "Not found" : `Not found<small>#${c.from}–#${c.to}</small>`;
-  const evs = c.events.map((e) => `${e.name} ${e.value.blocks}`).join(", ");
+  const evs = c.events.map((e) => `${e.name} ${e.value.blocks}${e.era !== undefined ? `, era ${e.era}` : ""}${e.dropped ? `, ${e.dropped} dropped` : ""}`).join(", ");
   const where = self ? "same block" : `#${c.block}, +${Math.round((c.ts - r.ts) / 1000)} s`;
   return `${esc(evs)}<small>${where}</small>`;
 }
@@ -272,8 +273,11 @@ function renderChain(c, ah) {
     ["DrawnCollators", l.drawnEra === undefined ? "none" : `era ${l.drawnEra}, ${l.drawn.length}`],
     sessionRow(l),
     [`Authored since #${num(l.lastReport)}`, `${l.drawnBlocks} by ${l.drawnAuthors} drawn`],
+    ...(l.setNotDrawn.length || l.setNotDrawnBlocks
+      ? [["Authored by validators in the set, not drawn", num(l.setNotDrawnBlocks), addrs(l.setNotDrawn)]]
+      : []),
     ["Authored by other collators", num(l.otherBlocks)],
-    ["Drawn not authoring lately", l.waiting.length ? addrs(l.waiting) : "0"],
+    [`Drawn not authoring in the last ${fmtAge(l.coveredMs / 1000)}`, l.waiting.length ? addrs(l.waiting) : "0"],
   ]);
   const self = c.def.para === 1000;
   const rows = c.reports.map((r) => `<tr><td>#${num(r.n)}<small>${ago(r.ts)}</small></td><td>${reportCell(r)}</td><td>${creditCell(r, self)}</td></tr>`).join("");
@@ -316,17 +320,19 @@ function renderPoints(snap) {
   const el = $("points");
   if (snap.ah.error || !p) { el.innerHTML = `<h2>Era points</h2><p class="err-text">${esc(snap.ah.error ?? p?.error)}</p>`; return; }
   if (p.error) { el.innerHTML = `<h2>Era points</h2><p class="err-text">${esc(p.error)}</p>`; return; }
-  const share = p.collationTotal !== undefined && p.total ? `${((100 * p.collationTotal) / p.total).toFixed(1)}%` : "–";
+  const share = (collation, total) => (collation !== undefined && total ? `${((100 * collation) / total).toFixed(1)}%` : "–");
   const stats = `<div class="stats">
     <div class="stat"><b>${num(p.era)}</b><span>Active era, started ${ago(snap.ah.eraStart)}</span></div>
-    <div class="stat"><b>${p.byServicePresent ? num(p.collationTotal ?? 0) : "–"}</b><span>ErasRewardPointsByService Collation${p.byServicePresent ? "" : ", not deployed yet"}</span></div>
-    <div class="stat"><b>${num(p.total)}</b><span>ErasRewardPoints total</span></div>
-    <div class="stat"><b>${share}</b><span>Collation share</span></div>
+    <div class="stat"><b>${p.byServicePresent ? num(p.collationTotal ?? 0) : "–"}</b><span>ErasRewardPointsByService Collation, era ${num(p.era)} so far${p.byServicePresent ? "" : ", not deployed yet"}</span></div>
+    <div class="stat"><b>${num(p.total)}</b><span>ErasRewardPoints total, era ${num(p.era)} so far</span></div>
+    <div class="stat"><b>${share(p.prevCollationTotal, p.prevTotal)}</b><span>Collation share, era ${num(p.prevEra)}</span></div>
+    <div class="stat"><b>${share(p.collationTotal, p.total)}</b><span>Collation share, era ${num(p.era)} so far</span></div>
   </div>`;
-  const perChain = `<div class="section"><h3>Credited this era, per chain</h3>
-    <table><thead><tr><th>Chain</th><th class="num">Reports</th><th class="num">Blocks</th><th class="num">Points</th></tr></thead><tbody>
-    ${p.perChain.map((r) => `<tr><td>${esc(r.name)}</td><td class="num">${r.reports}</td><td class="num">${num(r.blocks)}</td><td class="num">${num(r.points)}</td></tr>`).join("")}
-    </tbody></table><p class="note">From the credits of the reports listed above only.</p></div>`;
+  const cell = (r, v) => `<td class="num">${r.error ? "–" : num(v)}</td>`;
+  const perChain = `<div class="section"><h3>Credited in era ${num(p.era)}, last reports read</h3>
+    <table><thead><tr><th>Chain</th><th class="num">Reports</th><th class="num">Blocks</th><th class="num">Points</th><th class="num">Dropped</th><th class="num">No credit</th></tr></thead><tbody>
+    ${p.perChain.map((r) => `<tr><td>${esc(r.name)}</td>${cell(r, r.reports)}${cell(r, r.blocks)}${cell(r, r.points)}${cell(r, r.dropped)}${cell(r, r.noCredit)}</tr>`).join("")}
+    </tbody></table></div>`;
   const top = p.top.slice(0, 15);
   const topTable = !p.byServicePresent ? "" : `<div class="section"><h3>Collation points per validator (top ${top.length} of ${p.top.length})</h3>
     <div class="table-wrap"><table><thead><tr><th>Validator</th><th class="num">Collation</th><th class="num">All points</th><th>Drawn on</th></tr></thead><tbody>

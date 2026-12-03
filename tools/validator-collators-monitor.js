@@ -36,6 +36,11 @@ const ERA_PALLETS = new Set(["ValidatorCollators", "ValidatorSetAnnouncer"]);
 const COLLATION = { type: "Collation" };
 // Extra Asset Hub blocks read when an announcement to some chain is not in the set-arrival window.
 const ANNOUNCE_EXTRA = 30;
+// Time around the expected early report that is scanned for it.
+const EARLY_BEFORE = 30_000;
+const EARLY_AFTER = 120_000;
+// Most report windows read to cover one Aura round of authors.
+const MAX_WINDOWS = 24;
 const RPC_TIMEOUT = 30_000;
 
 const withTimeout = (p, what) =>
@@ -63,6 +68,12 @@ class Chain {
   async head() {
     const [best] = await withTimeout(this.client.getBestBlocks(), `${this.def.name} best block`);
     this.best = best;
+    // Rebuilt after a runtime upgrade, so pallets added by the upgrade are seen without a reload.
+    const { specVersion } = await withTimeout(this.client._request("state_getRuntimeVersion", [best.hash]), "runtime version");
+    if (specVersion !== this.specVersion) {
+      this.specVersion = specVersion;
+      this.items = null;
+    }
     if (!this.items) {
       const md = unifyMetadata(decAnyMetadata(await withTimeout(this.client.getMetadata(best.hash), "metadata")));
       this.items = new Set(
@@ -72,6 +83,10 @@ class Chain {
           ...p.constants.map((c) => `${p.name}.${c.name}`),
         ]),
       );
+      // Variants of the `Parameters` key, i.e. the parameter groups this runtime has.
+      const params = md.pallets.find((p) => p.name === "Parameters")?.storage?.items.find((i) => i.name === "Parameters");
+      const keyDef = params?.type?.tag === "map" ? md.lookup[params.type.value.key]?.def : undefined;
+      this.paramGroups = new Set(keyDef?.tag === "variant" ? keyDef.value.map((v) => v.name) : []);
     }
     return best;
   }
@@ -133,15 +148,20 @@ class Chain {
     return this.eventsByNumber.get(n);
   }
 
+  async blockMs() {
+    if (this.msPerBlock === null) {
+      const best = this.best.number;
+      const from = Math.max(best - 1000, 1);
+      this.msPerBlock = best > from ? ((await this.timestamp(best)) - (await this.timestamp(from))) / (best - from) : 6000;
+    }
+    return this.msPerBlock;
+  }
+
   // First block whose timestamp is at least `ts`, or best + 1 when none is yet.
   async firstBlockAtOrAfter(ts) {
     const best = this.best.number;
     if ((await this.timestamp(best)) < ts) return best + 1;
-    if (this.msPerBlock === null) {
-      const from = Math.max(best - 1000, 1);
-      this.msPerBlock = ((await this.timestamp(best)) - (await this.timestamp(from))) / (best - from);
-    }
-    const guess = best - Math.round(((await this.timestamp(best)) - ts) / this.msPerBlock);
+    const guess = best - Math.round(((await this.timestamp(best)) - ts) / (await this.blockMs()));
     let lo = Math.max(guess - 20, 1);
     let hi = Math.min(Math.max(guess + 20, lo), best);
     while (lo > 1 && (await this.timestamp(lo)) > ts) lo = Math.max(lo - 500, 1);
@@ -159,8 +179,15 @@ class Chain {
   }
 }
 
+// The converter events of `para` in a block. Staking emits ServicePointsCredited just before each
+// BlocksCredited, so the one before it gives the era credited and the entries dropped.
 const creditEvents = (events, para) =>
-  events.filter((e) => e.pallet === "StakingPointsConverter" && CREDIT_EVENTS.has(e.name) && e.value?.source === para);
+  events.flatMap((e, i) => {
+    if (e.pallet !== "StakingPointsConverter" || !CREDIT_EVENTS.has(e.name) || e.value?.source !== para) return [];
+    const prev = events[i - 1];
+    const staking = prev?.pallet === "Staking" && prev.name === "ServicePointsCredited" ? prev.value : undefined;
+    return [{ ...e, era: staking?.era, dropped: staking?.dropped }];
+  });
 
 export class Monitor {
   constructor(networkKey) {
@@ -228,12 +255,22 @@ export class Monitor {
     const ah = this.ah;
     const active = await ah.q("Staking.ActiveEra");
     return {
+      collationEnabled: await this.readCollationEnabled(),
       converter: ah.has("StakingPointsConverter"),
       byService: ah.has("Staking.ErasRewardPointsByService"),
       era: active?.index,
       eraStart: active?.start !== undefined ? Number(active.start) : undefined,
       maxPointsPerService: await ah.constant("StakingPointsConverter.MaxPointsPerService"),
     };
+  }
+
+  // `ValidatorCollation::Enabled` in the Asset Hub parameters, false when not stored. `undefined`
+  // when the runtime has no such parameter, so collation is not switched by it.
+  async readCollationEnabled() {
+    const ah = this.ah;
+    if (!ah.paramGroups.has("ValidatorCollation")) return undefined;
+    const v = await ah.q("Parameters.Parameters", { type: "ValidatorCollation", value: { type: "Enabled", value: undefined } });
+    return v?.value?.value === true;
   }
 
   async readChain(chain, ah, reports) {
@@ -292,16 +329,31 @@ export class Monitor {
 
     const lastReport = Math.floor(best / period) * period;
     const authored = (await chain.entries("ValidatorCollators.AuthoredBlocks")) ?? [];
-    const byDrawn = authored.filter((e) => drawnKeys.has(accountKey(e.keyArgs[0])));
-    const others = authored.filter((e) => !drawnKeys.has(accountKey(e.keyArgs[0])));
-    // One report window is often shorter than an Aura round, so the counts of the previous window,
-    // read just before the last report, are added to tell who authored lately.
-    const previous = await this.previousWindow(chain, lastReport);
-    const recentKeys = new Set([...authored, ...previous].map((e) => accountKey(e.keyArgs[0])));
+    // Reports credit every author in the stored set, drawn or not. Others get nothing.
+    const setKeys = new Set((external?.validators ?? []).map(accountKey));
+    const authorKey = (e) => accountKey(e.keyArgs[0]);
+    const byDrawn = authored.filter((e) => drawnKeys.has(authorKey(e)));
+    const bySetNotDrawn = authored.filter((e) => !drawnKeys.has(authorKey(e)) && setKeys.has(authorKey(e)));
+    const others = authored.filter((e) => !drawnKeys.has(authorKey(e)) && !setKeys.has(authorKey(e)));
+    // A report window is often shorter than an Aura round, so the counts of earlier windows, read
+    // just before each report, are added until they cover one round.
     const slot = chain.has("Aura.SlotDuration") ? Number(await chain.constant("Aura.SlotDuration")) : undefined;
-    const coveredMs = bestTs - (await chain.timestamp(Math.max(lastReport - period, 1)));
+    const roundMs = slot && session ? slot * (session.length + 1) : undefined;
+    const windowMs = period * (await chain.blockMs());
+    const windows = Math.min(Math.max(roundMs ? Math.ceil(roundMs / windowMs) : 1, 1), MAX_WINDOWS);
+    const reportBlocks = Array.from({ length: windows }, (_, i) => lastReport - i * period).filter((r) => r > 1);
+    const previous = (await Promise.all(reportBlocks.map((r) => this.windowBefore(chain, r)))).flat();
+    const recentKeys = new Set([...authored, ...previous].map(authorKey));
+    const coveredMs = bestTs - (await chain.timestamp(Math.max(lastReport - windows * period, 1)));
 
     const reportRows = await this.readReports(chain, period, lastReport, reports, ah);
+    const early = await this.readEarlyReport(chain, ah, {
+      period, eraDuration: Number(eraDuration), margin: Number(margin), receivedAt, setEra: external?.era,
+    });
+    if (early && !reportRows.some((r) => r.n === early.n)) {
+      reportRows.push(early);
+      reportRows.sort((a, b) => b.n - a.n);
+    }
     const eraEvents = await this.readEraEvents(chain, ah, receivedAt !== undefined ? Number(receivedAt) : undefined, external?.era);
 
     return {
@@ -332,26 +384,53 @@ export class Monitor {
         blocksSince: best - lastReport,
         drawnAuthors: byDrawn.length,
         drawnBlocks: byDrawn.reduce((s, e) => s + e.value, 0),
+        setNotDrawnBlocks: bySetNotDrawn.reduce((s, e) => s + e.value, 0),
         otherBlocks: others.reduce((s, e) => s + e.value, 0),
+        // Session members in the stored set but not drawn: they collate as invulnerables or
+        // candidates, and their blocks are credited.
+        setNotDrawn: notDrawn.filter((a) => setKeys.has(accountKey(a))),
         waiting: drawnInSession.filter((a) => !recentKeys.has(accountKey(a))),
         coveredMs,
-        roundMs: slot && session ? slot * (session.length + 1) : undefined,
+        roundMs,
       },
       reports: reportRows,
       eraEvents,
     };
   }
 
-  async previousWindow(chain, lastReport) {
-    const cacheKey = `${chain.def.key}:${lastReport}`;
+  // AuthoredBlocks just before report block `report`, i.e. the counts of the window it reports.
+  async windowBefore(chain, report) {
+    const cacheKey = `${chain.def.key}:${report}`;
     if (!this.windows.has(cacheKey)) {
       const p = chain
-        .hash(lastReport - 1)
+        .hash(report - 1)
         .then((at) => withTimeout(chain.api.query.ValidatorCollators.AuthoredBlocks.getEntries({ at }), "AuthoredBlocks before the report"));
       p.catch(() => this.windows.delete(cacheKey));
       this.windows.set(cacheKey, p);
     }
     return this.windows.get(cacheKey);
+  }
+
+  // The report made once per set when ReportMargin remains of ExpectedEraDuration. It removes
+  // ExternalSetReceivedAt, which is then no longer there to say when the set arrived, so it is
+  // looked for around the Asset Hub era start plus the era duration minus the margin. Only the
+  // one of the active era: the previous one is not at a known time.
+  async readEarlyReport(chain, ah, { period, eraDuration, margin, receivedAt, setEra }) {
+    if (receivedAt !== undefined || setEra === undefined || setEra !== ah.era || ah.eraStart === undefined) return undefined;
+    const cacheKey = `${chain.def.key}:early:${setEra}`;
+    if (this.eraScans.has(cacheKey)) return this.eraScans.get(cacheKey);
+    const due = ah.eraStart + eraDuration - Math.min(margin, eraDuration / 2);
+    const from = await chain.firstBlockAtOrAfter(due - EARLY_BEFORE);
+    const to = Math.min(await chain.firstBlockAtOrAfter(due + EARLY_AFTER), chain.best.number);
+    const numbers = Array.from({ length: Math.max(to - from + 1, 0) }, (_, i) => from + i).filter((n) => n % period !== 0);
+    const perBlock = await Promise.all(numbers.map((n) => chain.events(n)));
+    const hit = perBlock.findIndex((evs) =>
+      evs.some((e) => e.pallet === "ValidatorCollators" && (e.name === "BlocksReported" || e.name === "BlocksReportFailed")),
+    );
+    const row = hit >= 0 ? { ...(await this.readReport(chain, numbers[hit], ah)), early: true } : undefined;
+    const scanned = (await chain.timestamp(to)) >= due + EARLY_AFTER;
+    if (row?.credit?.status !== "pending" && (row || scanned)) this.eraScans.set(cacheKey, row);
+    return row;
   }
 
   async readReports(chain, period, lastReport, count, ahInfo) {
@@ -367,7 +446,7 @@ export class Monitor {
     const ts = await chain.timestamp(n);
     const row = { n, ts };
     if (!report) {
-      row.kind = events.some((e) => e.name === "CollatorsDrawn") ? "rotation" : "none";
+      row.kind = events.some((e) => e.name === "CollatorsDrawn" || e.name === "NothingToDraw") ? "rotation" : "none";
       this.matches.set(cacheKey, row);
       return row;
     }
@@ -451,6 +530,11 @@ export class Monitor {
     if (ah.era === undefined) return { era: undefined };
     const all = await conv.q("Staking.ErasRewardPoints", ah.era);
     const byService = ah.byService ? await conv.q("Staking.ErasRewardPointsByService", ah.era, COLLATION) : undefined;
+    // Relay points come with each relay session report and collation points every ReportPeriod,
+    // so the active era's share is only final once the era is over.
+    const prev = ah.era > 0 ? ah.era - 1 : undefined;
+    const prevAll = prev !== undefined ? await conv.q("Staking.ErasRewardPoints", prev) : undefined;
+    const prevByService = prev !== undefined && ah.byService ? await conv.q("Staking.ErasRewardPointsByService", prev, COLLATION) : undefined;
     const allByKey = new Map((all?.individual ?? []).map(([who, p]) => [accountKey(who), p]));
     const drawnOn = new Map();
     for (const c of chains) {
@@ -462,18 +546,28 @@ export class Monitor {
     const top = (byService?.individual ?? [])
       .map(([who, p]) => ({ who, collation: p, total: allByKey.get(accountKey(who)) ?? 0, drawnOn: drawnOn.get(accountKey(who)) ?? [] }))
       .sort((a, b) => b.collation - a.collation);
+    // Credits of the reports read, by the era staking credited them to.
     const perChain = chains.map((c) => {
+      if (c.error || !c.reports) return { name: c.def.name, error: true };
       const pps = c.pointsConfig?.pointsPerService ?? 0;
-      const credits = (c.reports ?? []).filter(
-        (r) => r.credit?.events && ah.eraStart !== undefined && r.credit.ts >= ah.eraStart,
-      );
-      const blocks = credits.flatMap((r) => r.credit.events.filter((e) => e.name === "BlocksCredited")).reduce((s, e) => s + e.value.blocks, 0);
-      return { name: c.def.name, reports: credits.length, blocks, points: blocks * Math.min(pps, ah.maxPointsPerService ?? pps) };
+      const credited = c.reports.flatMap((r) => r.credit?.events ?? []).filter((e) => e.name === "BlocksCredited" && e.era === ah.era);
+      const blocks = credited.reduce((s, e) => s + e.value.blocks, 0);
+      return {
+        name: c.def.name,
+        reports: credited.length,
+        noCredit: c.reports.filter((r) => ["pending", "missing", "unknown"].includes(r.credit?.status)).length,
+        blocks,
+        points: blocks * Math.min(pps, ah.maxPointsPerService ?? pps),
+        dropped: credited.reduce((s, e) => s + (e.dropped ?? 0), 0),
+      };
     });
     return {
       era: ah.era,
       total: all?.total,
       collationTotal: byService?.total,
+      prevEra: prev,
+      prevTotal: prevAll?.total,
+      prevCollationTotal: prevByService?.total,
       byServicePresent: ah.byService,
       top,
       perChain,
@@ -495,16 +589,20 @@ export function chainChecks(c, ah, paraNames) {
     return checks;
   }
   const { config, live } = c;
-  const capOff = config.maxCollators?.type === "None";
+  // Disabled on Asset Hub: no set is stored or sent, so the set, draw and report checks don't apply.
+  const disabled = ah.collationEnabled === false;
+  if (disabled) add("ValidatorCollation::Enabled", "na", "false");
+  const capOff = disabled || config.maxCollators?.type === "None";
 
-  if (ah.era === undefined) add("Set received", "na", "active era unknown");
+  if (disabled) add("Set received", "na", "collation disabled");
+  else if (ah.era === undefined) add("Set received", "na", "active era unknown");
   else if (live.externalEra === undefined) add("Set received", "warn", "none");
   else if (live.externalEra === ah.era) add("Set received", "ok", `era ${live.externalEra}`);
   else add("Set received", "warn", `era ${live.externalEra}, active era ${ah.era}`);
 
   const drawn = live.drawn.length;
   const rotation = config.pending === "Idle" ? "" : `rotation ${config.pending}`;
-  if (capOff) add("Drawn in session", "na", "MaxCollators is None");
+  if (capOff) add("Drawn in session", "na", disabled ? "collation disabled" : "MaxCollators is None");
   else if (!drawn) add("Drawn in session", rotation ? "warn" : "bad", "0 / 0", { detail: rotation });
   else {
     const status = live.drawnInSession === drawn ? (rotation ? "warn" : "ok") : live.drawnInSession || rotation ? "warn" : "bad";
@@ -518,6 +616,10 @@ export function chainChecks(c, ah, paraNames) {
   else if (live.coveredMs < live.roundMs) add("Drawn authoring", "na", `${authored} / ${live.drawnInSession} so far`, { detail: `round in progress, ${window}` });
   else add("Drawn authoring", live.waiting.length ? "warn" : "ok", `${authored} / ${live.drawnInSession}`, { detail: `last ${window}`, who: live.waiting });
 
+  if (live.setNotDrawn.length) {
+    add("In set, not drawn, credited", "warn", String(live.setNotDrawn.length), { who: live.setNotDrawn });
+  }
+
   const sent = c.reports.filter((r) => r.kind === "BlocksReported" || r.kind === "BlocksReportFailed");
   // A credit lands some blocks after a remote report, so a fresh pending one is judged by the previous report.
   const fresh = sent[0]?.credit?.status === "pending" && Date.now() - sent[0].ts < 120_000;
@@ -526,6 +628,10 @@ export function chainChecks(c, ah, paraNames) {
 
   const failed = c.reports.filter((r) => r.kind === "BlocksReportFailed").map((r) => `#${n(r.n)}`);
   if (failed.length) add("BlocksReportFailed", "bad", `at ${failed.join(", ")}`);
+  const dropped = c.reports.flatMap((r) => r.credit?.events ?? []).filter((e) => e.dropped);
+  if (dropped.length) {
+    add("ServicePointsCredited dropped", "warn", String(dropped.reduce((s, e) => s + e.dropped, 0)), { detail: "entries not exposed in the era" });
+  }
   const unexpected = c.eraEvents.events.filter((e) => e.name === "Unexpected").map((e) => `#${n(e.n)}`);
   if (unexpected.length) add("Unexpected", "bad", `at ${unexpected.join(", ")}`);
 
@@ -544,12 +650,14 @@ export function chainChecks(c, ah, paraNames) {
     const eras = [...new Set(announcer.map((e) => e.value.era))].join(", ");
     if (sentTo.length) add("Set announced", "ok", `${sentTo.map(name).join(", ")} (era ${eras})`);
     const notSent = Object.keys(paraNames).map(Number).filter((p) => p !== 1000 && !sentTo.includes(p));
-    if (notSent.length) {
+    if (notSent.length && disabled) add("Set announced", "na", "collation disabled");
+    else if (notSent.length) {
       const reasons = announcer.filter((e) => e.name !== "AnnouncementSent").map((e) => e.name);
       add("Set not announced", "bad", notSent.map(name).join(", "), { detail: reasons.join(", ") });
     }
     const p = ah.points;
     if (!p || p.error || !p.byServicePresent) add("Points current era", "na", "not available");
+    else if (disabled && !p.collationTotal) add("Points current era", "na", `0, era ${p.era}`);
     else if (p.collationTotal) add("Points current era", "ok", `${n(p.collationTotal)}, era ${p.era}`);
     else add("Points current era", Date.now() - ah.eraStart > 900_000 ? "warn" : "na", `0, era ${p.era}`);
   }

@@ -11,9 +11,9 @@ export const NETWORKS = {
     subscan: "https://assethub-westend.subscan.io",
     relay: { key: "relay", name: "Relay chain", url: "wss://westend-rpc.polkadot.io" },
     chains: [
-      { key: "asset-hub", name: "Asset Hub", para: 1000, url: "wss://westend-asset-hub-rpc.polkadot.io" },
-      { key: "people", name: "People", para: 1004, url: "wss://westend-people-rpc.polkadot.io" },
-      { key: "bulletin", name: "Bulletin", para: 1010, url: "wss://westend-bulletin-rpc.polkadot.io" },
+      { key: "asset-hub", name: "Asset Hub", para: 1000, blockMs: 2000, url: "wss://westend-asset-hub-rpc.polkadot.io" },
+      { key: "people", name: "People", para: 1004, blockMs: 2000, url: "wss://westend-people-rpc.polkadot.io" },
+      { key: "bulletin", name: "Bulletin", para: 1010, blockMs: 6000, url: "wss://westend-bulletin-rpc.polkadot.io" },
     ],
   },
   polkadot: {
@@ -22,9 +22,9 @@ export const NETWORKS = {
     subscan: "https://assethub-polkadot.subscan.io",
     relay: { key: "relay", name: "Relay chain", url: "wss://rpc.polkadot.io" },
     chains: [
-      { key: "asset-hub", name: "Asset Hub", para: 1000, url: "wss://polkadot-asset-hub-rpc.polkadot.io" },
-      { key: "people", name: "People", para: 1004, url: "wss://polkadot-people-rpc.polkadot.io" },
-      { key: "bulletin", name: "Bulletin", para: 1010, url: "wss://bulletin-rpc.polkadot.io" },
+      { key: "asset-hub", name: "Asset Hub", para: 1000, blockMs: 2000, url: "wss://polkadot-asset-hub-rpc.polkadot.io" },
+      { key: "people", name: "People", para: 1004, blockMs: 2000, url: "wss://polkadot-people-rpc.polkadot.io" },
+      { key: "bulletin", name: "Bulletin", para: 1010, blockMs: 6000, url: "wss://bulletin-rpc.polkadot.io" },
     ],
   },
 };
@@ -42,6 +42,14 @@ const EARLY_AFTER = 120_000;
 // Most report windows read to cover one Aura round of authors.
 const MAX_WINDOWS = 24;
 const RPC_TIMEOUT = 30_000;
+// Most block reads in flight per chain when reading the turns of a whole era.
+const READ_BATCH = 20;
+// Percentage points a drawn validator's blocks per turn may sit below the other collators' before it is flagged.
+const TURNS_MARGIN = 0.05;
+// Fewer expected blocks than this many slots' worth are too few to judge a rate.
+const TURNS_MIN_SLOTS = 4;
+// Measured block time this far off the configured one makes the expected blocks unreliable.
+const BLOCK_MS_TOLERANCE = 0.1;
 
 const withTimeout = (p, what) =>
   Promise.race([
@@ -61,6 +69,10 @@ class Chain {
     this.hashes = new Map();
     this.stamps = new Map();
     this.eventsByNumber = new Map();
+    this.atBlock = new Map();
+    this.setsBySession = new Map();
+    this.inFlight = 0;
+    this.queued = [];
     this.items = null;
     this.msPerBlock = null;
   }
@@ -148,6 +160,88 @@ class Chain {
     return this.eventsByNumber.get(n);
   }
 
+  // `fn()` once fewer than READ_BATCH limited reads are in flight on this chain.
+  async limited(fn) {
+    while (this.inFlight >= READ_BATCH) await new Promise((resolve) => this.queued.push(resolve));
+    this.inFlight++;
+    try {
+      return await fn();
+    } finally {
+      this.inFlight--;
+      this.queued.shift()?.();
+    }
+  }
+
+  // Storage item `path` at block `n`.
+  read(path, n) {
+    const [pallet, item] = path.split(".");
+    const query = this.api.query[pallet][item];
+    return this.limited(async () => {
+      const at = await this.hash(n);
+      return withTimeout(item === "AuthoredBlocks" ? query.getEntries({ at }) : query.getValue({ at }), `${path} #${n}`);
+    });
+  }
+
+  // Storage item `path` at block `n`, cached until the next draw. Failed reads are dropped from the cache and retried.
+  at(path, n, map = (v) => v) {
+    const cacheKey = `${path}@${n}`;
+    if (!this.atBlock.has(cacheKey)) {
+      const p = this.read(path, n).then(map);
+      p.catch(() => this.atBlock.delete(cacheKey));
+      this.atBlock.set(cacheKey, p);
+    }
+    return this.atBlock.get(cacheKey);
+  }
+
+  slotAt(n) {
+    return this.at("Aura.CurrentSlot", n, Number);
+  }
+
+  sessionAt(n) {
+    return this.at("Session.CurrentIndex", n, Number);
+  }
+
+  receivedAtAt(n) {
+    return this.at("ValidatorCollators.ExternalSetReceivedAt", n, (v) => (v === undefined ? undefined : Number(v)));
+  }
+
+  // Session.Validators only changes with Session.CurrentIndex, so it is cached per session.
+  async validatorsAt(n) {
+    const session = await this.sessionAt(n);
+    if (!this.setsBySession.has(session)) {
+      const p = this.read("Session.Validators", n).then((list) => list.map(accountKey));
+      p.catch(() => this.setsBySession.delete(session));
+      this.setsBySession.set(session, p);
+    }
+    return this.setsBySession.get(session);
+  }
+
+  // Drops the per-block reads of the previous draw's span, and the cached blocks before `drawAt`.
+  forgetSpan(drawAt) {
+    this.atBlock.clear();
+    this.setsBySession.clear();
+    this.spanEarly = undefined;
+    for (const cache of [this.hashes, this.stamps, this.eventsByNumber]) {
+      for (const n of cache.keys()) if (n < drawAt) cache.delete(n);
+    }
+  }
+
+  // AuthoredBlocks at block `n` as account key to count.
+  authoredAt(n) {
+    return this.at("ValidatorCollators.AuthoredBlocks", n, (entries) => new Map(entries.map((e) => [accountKey(e.keyArgs[0]), e.value])));
+  }
+
+  // First block in `lo..=hi` where `test` holds, for a test that stays true once true. `undefined` if none.
+  async firstWhere(lo, hi, test) {
+    if (lo > hi || !(await test(hi))) return undefined;
+    while (lo < hi) {
+      const mid = Math.floor((lo + hi) / 2);
+      if (await test(mid)) hi = mid;
+      else lo = mid + 1;
+    }
+    return lo;
+  }
+
   async blockMs() {
     if (this.msPerBlock === null) {
       const best = this.best.number;
@@ -178,6 +272,9 @@ class Chain {
     this.client.destroy();
   }
 }
+
+// Slots t' <= t with t' % len === i.
+const slotsUpTo = (t, i, len) => (t < i ? 0 : Math.floor((t - i) / len) + 1);
 
 // The converter events of `para` in a block. Staking emits ServicePointsCredited just before each
 // BlocksCredited, so the one before it gives the era credited and the entries dropped.
@@ -355,6 +452,22 @@ export class Monitor {
       reportRows.sort((a, b) => b.n - a.n);
     }
     const eraEvents = await this.readEraEvents(chain, ah, receivedAt !== undefined ? Number(receivedAt) : undefined, external?.era);
+    // The forced rotations after a set arrives each emit CollatorsDrawn. The first draws the set,
+    // the second is the session change that enacts it.
+    const draws = eraEvents.events.filter((e) => e.name === "CollatorsDrawn" && e.value.era === drawnEntry?.era);
+    const drawAt = draws.find((e) => e.value.new_external)?.n;
+    const enactedAt = draws.find((e) => e.n > drawAt && !e.value.new_external)?.n;
+    if (drawAt !== undefined && drawAt !== chain.drawAt) {
+      chain.forgetSpan(drawAt);
+      chain.drawAt = drawAt;
+    }
+    const turns = !drawn.length
+      ? { reason: "none drawn" }
+      : drawAt !== undefined
+      ? await this.readTurns(chain, { period, drawAt, enactedAt, to: best, drawn, early }).catch((e) => ({ reason: String(e?.message ?? e) }))
+      : external?.era !== ah.era
+      ? { reason: `no set received in era ${ah.era ?? "?"}, set of era ${drawnEntry?.era} still drawn` }
+      : { reason: "draw not seen in the blocks read around the set arrival" };
 
     return {
       ...base,
@@ -395,6 +508,153 @@ export class Monitor {
       },
       reports: reportRows,
       eraEvents,
+      turns,
+    };
+  }
+
+  // Blocks each drawn collator authored since its set took over, against the blocks its Aura turns
+  // allow. Block n is authored by Session.Validators at n - 1, entry slot(n) % length, and a slot
+  // allows slot duration / block time blocks. AuthoredBlocks at report - 1 holds the blocks since the
+  // previous report, and the report block itself goes to its slot's author. The slots where the
+  // session changes, and the last slot so far, expect what was authored in them. AuthoredBlocks
+  // counts only enacted drawn collators where EnactedCollators exists, so other collators then get
+  // the rest of the span. Block reads go through the chain's READ_BATCH limit.
+  // `drawAt` is the block that drew the set, `enactedAt` the session change that enacted it when
+  // known, `to` the last block read. A ReportPeriod change within the span is not seen.
+  async readTurns(chain, { period, drawAt, enactedAt, to, drawn, early }) {
+    if (!chain.has("Aura.SlotDuration") || !chain.def.blockMs) return { reason: "Aura slot duration unknown" };
+    const perSlot = Math.round(Number(await chain.constant("Aura.SlotDuration")) / chain.def.blockMs);
+    const after = (s) => async (n) => (await chain.sessionAt(n)) > s;
+    const enacted = enactedAt ?? (await chain.firstWhere(drawAt + 1, to, after(await chain.sessionAt(drawAt))));
+    if (enacted === undefined || enacted >= to) return { reason: `set drawn at #${drawAt}, takes over at the next session` };
+    const from = enacted + 1;
+    const blocks = to - from + 1;
+
+    const reports = [];
+    for (let r = Math.ceil(from / period) * period; r <= to; r += period) reports.push(r);
+    const points = [...new Set([enacted, ...reports, to])];
+    const eventsAt = (n) => chain.limited(() => chain.events(n));
+    const sessions = await Promise.all(points.map((n) => chain.sessionAt(n)));
+    const gapChanges = await Promise.all(
+      points.slice(1).map(async (hi, i) => {
+        const found = [];
+        for (let at = points[i], s = sessions[i]; s !== sessions[i + 1]; s = await chain.sessionAt(at)) {
+          at = await chain.firstWhere(at + 1, hi, after(s));
+          found.push(at);
+        }
+        return found;
+      }),
+    );
+    const changes = [enacted, ...gapChanges.flat()];
+
+    const reportEvents = await Promise.all(reports.map(eventsAt));
+    const hasEvent = (evs, name) => evs.some((e) => e.pallet === "ValidatorCollators" && e.name === name);
+    const failed = new Set(reports.filter((_, i) => hasEvent(reportEvents[i], "BlocksReportFailed")));
+    const resets = new Set(reports.filter((_, i) => hasEvent(reportEvents[i], "BlocksReported")));
+    // The early report clears ExternalSetReceivedAt. The block found by the scan around its expected
+    // time is taken when it is the one that cleared it. Once found, it is kept for this draw.
+    const setAt = await chain.receivedAtAt(enacted);
+    const cleared = async (n) => (await chain.receivedAtAt(n)) !== setAt;
+    const known = chain.spanEarly?.drawAt === drawAt ? chain.spanEarly.n : undefined;
+    const fast = early && early.n >= from && early.n <= to && (await cleared(early.n)) && !(await cleared(early.n - 1));
+    const earlyAt =
+      known >= from && known <= to ? known : setAt === undefined ? undefined : fast ? early.n : await chain.firstWhere(from, to, cleared);
+    if (earlyAt !== undefined) {
+      chain.spanEarly = { drawAt, n: earlyAt };
+      const evs = await eventsAt(earlyAt);
+      if (hasEvent(evs, "BlocksReported")) resets.add(earlyAt);
+      if (hasEvent(evs, "BlocksReportFailed")) failed.add(earlyAt);
+    }
+    const resetBlocks = [...resets].sort((a, b) => a - b);
+
+    const owner = async (n) => {
+      const [set, slot] = await Promise.all([chain.validatorsAt(n - 1), chain.slotAt(n)]);
+      return set[slot % set.length];
+    };
+    const tally = () => {
+      const m = new Map();
+      return { m, add: (k, v) => m.set(k, (m.get(k) ?? 0) + v) };
+    };
+
+    const authored = tally();
+    const [snapshots, resetOwners] = await Promise.all([
+      Promise.all([from - 1, ...resetBlocks.map((r) => r - 1), to].map((n) => chain.authoredAt(n))),
+      Promise.all(resetBlocks.map(owner)),
+    ]);
+    const addMap = (map, sign) => map.forEach((v, k) => authored.add(k, sign * v));
+    // The counts at from - 1 are of blocks before the span, since the last report before it. They
+    // are still in the counts at the first report - 1, or at `to` if there is no report yet.
+    addMap(snapshots[0], -1);
+    resetBlocks.forEach((_, i) => {
+      addMap(snapshots[i + 1], 1);
+      authored.add(resetOwners[i], 1);
+    });
+    addMap(snapshots.at(-1), 1);
+
+    const expected = tally();
+    const edges = new Map(await Promise.all([...changes, to].map(async (b) => [await chain.slotAt(b), b])));
+    await Promise.all(
+      [...edges].map(async ([slot, near]) => {
+        const around = Array.from({ length: 2 * perSlot + 3 }, (_, i) => near - perSlot - 1 + i).filter((n) => n >= from && n <= to);
+        const slots = await Promise.all(around.map((n) => chain.slotAt(n)));
+        const owners = await Promise.all(around.filter((_, i) => slots[i] === slot).map(owner));
+        owners.forEach((k) => expected.add(k, 1));
+      }),
+    );
+    const rounds = await Promise.all(
+      changes.map((c, j) => Promise.all([chain.validatorsAt(c), chain.slotAt(c), chain.slotAt(changes[j + 1] ?? to)])),
+    );
+    for (const [set, start, end] of rounds) {
+      const [first, last] = [start + 1, end - 1];
+      if (last < first) continue;
+      set.forEach((k, i) => expected.add(k, perSlot * (slotsUpTo(last, i, set.length) - slotsUpTo(first - 1, i, set.length))));
+    }
+
+    const drawnKeys = new Set(drawn.map(accountKey));
+    const sum = (m, keep = () => true) => [...m].filter(([k]) => keep(k)).reduce((a, [, v]) => a + v, 0);
+    const minExpected = TURNS_MIN_SLOTS * perSlot;
+    const allAuthors = !chain.has("ValidatorCollators.EnactedCollators");
+    let rows = drawn.map((who) => ({ who, expected: expected.m.get(accountKey(who)) ?? 0, authored: authored.m.get(accountKey(who)) ?? 0 }));
+    const drawnAuthored = rows.reduce((a, r) => a + r.authored, 0);
+    const others = {
+      expected: sum(expected.m, (k) => !drawnKeys.has(k)),
+      authored: allAuthors ? sum(authored.m, (k) => !drawnKeys.has(k)) : blocks - drawnAuthored,
+    };
+    // Partial slots cost every author alike, so drawn collators are judged against the better of the
+    // other collators and the median drawn one. With few other collators, one down would drag theirs.
+    const rates = rows.filter((r) => r.expected >= minExpected).map((r) => r.authored / r.expected).sort((a, b) => a - b);
+    const mid = rates.length / 2;
+    const candidates = [
+      ...(others.expected >= minExpected ? [{ rate: others.authored / others.expected, of: "other collators" }] : []),
+      ...(rates.length ? [{ rate: rates.length % 2 ? rates[Math.floor(mid)] : (rates[mid - 1] + rates[mid]) / 2, of: "median drawn" }] : []),
+    ];
+    const reference = candidates.reduce((best, c) => (c.rate > best.rate ? c : best), candidates[0] ?? { rate: blocks / sum(expected.m), of: "all collators" });
+    reference.flagBelow = Math.max(reference.rate - TURNS_MARGIN, 0);
+    rows = rows
+      .map((r) => ({ ...r, low: r.expected >= minExpected && r.authored / r.expected < reference.flagBelow }))
+      .sort((a, b) => a.authored / (a.expected || 1) - b.authored / (b.expected || 1));
+    const measuredMs = await chain.blockMs();
+    return {
+      from,
+      to,
+      fromTs: await chain.timestamp(from),
+      perSlot,
+      sessions: changes.length,
+      consistent:
+        !failed.size &&
+        rows.every((r) => r.authored >= 0 && r.authored <= r.expected) &&
+        (allAuthors ? sum(authored.m) === blocks : drawnAuthored <= blocks),
+      failed: [...failed],
+      earlyAt,
+      rows,
+      others,
+      reference,
+      minExpected,
+      blockMs: {
+        configured: chain.def.blockMs,
+        measured: measuredMs,
+        off: Math.abs(measuredMs / chain.def.blockMs - 1) > BLOCK_MS_TOLERANCE,
+      },
     };
   }
 
@@ -615,6 +875,20 @@ export function chainChecks(c, ah, paraNames) {
   else if (!live.roundMs) add("Drawn authoring", "na", "Aura slot duration unknown");
   else if (live.coveredMs < live.roundMs) add("Drawn authoring", "na", `${authored} / ${live.drawnInSession} so far`, { detail: `round in progress, ${window}` });
   else add("Drawn authoring", live.waiting.length ? "warn" : "ok", `${authored} / ${live.drawnInSession}`, { detail: `last ${window}`, who: live.waiting });
+
+  const t = c.turns;
+  const pct = (v) => `${(100 * v).toFixed(1)}%`;
+  if (capOff) add("Blocks vs turns", "na", disabled ? "collation disabled" : "MaxCollators is None");
+  else if (!t || t.reason) add("Blocks vs turns", "na", t?.reason ?? "not read");
+  else if (!t.rows.some((r) => r.expected)) add("Blocks vs turns", "na", "none expected yet");
+  else {
+    const low = t.rows.filter((r) => r.low);
+    const drawnRate = t.rows.reduce((s, r) => s + r.authored, 0) / t.rows.reduce((s, r) => s + r.expected, 0);
+    const ref = `${t.reference.of} ${pct(t.reference.rate)}`;
+    const value = low.length ? `${low.length} drawn over ${100 * TURNS_MARGIN} percentage points below ${ref}` : `drawn ${pct(drawnRate)}, ${ref}`;
+    const detail = [`since #${n(t.from)}`, ...(t.consistent ? [] : ["approximate"])].join(", ");
+    add("Blocks vs turns", low.length ? "warn" : "ok", value, { detail, who: low.map((r) => r.who) });
+  }
 
   if (live.setNotDrawn.length) {
     add("In set, not drawn, credited", "warn", String(live.setNotDrawn.length), { who: live.setNotDrawn });

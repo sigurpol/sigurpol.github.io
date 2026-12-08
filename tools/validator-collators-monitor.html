@@ -136,7 +136,7 @@ a.addr:hover { text-decoration: underline; }
 
 <script type="module">
 // Bump the version whenever the JS changes, so browsers don't pair new HTML with a cached old JS.
-import { Monitor, NETWORKS, overall, fmtAge, toSs58 } from "./validator-collators-monitor.js?v=4";
+import { Monitor, NETWORKS, overall, fmtAge, toSs58 } from "./validator-collators-monitor.js?v=5";
 
 const $ = (id) => document.getElementById(id);
 const esc = (v) => String(v ?? "").replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" })[c]);
@@ -226,6 +226,23 @@ function sessionRow(l) {
   return ["Session.Validators", value, details];
 }
 
+function turnsSection(t) {
+  if (!t || t.reason) return `<p class="note">${esc(t?.reason ?? "Not read.")}</p>`;
+  const pct = (a, e) => (e ? `${((100 * a) / e).toFixed(1)}%` : "–");
+  const rows = t.rows.map((r) => `<tr><td>${addr(r.who)}</td><td class="num">${num(r.authored)}</td><td class="num">${num(r.expected)}</td>
+    <td class="num">${num(Math.max(r.expected - r.authored, 0))}</td><td class="num">${pct(r.authored, r.expected)}${r.low ? "<small>below reference</small>" : ""}</td></tr>`).join("");
+  const notes = [
+    `#${num(t.from)}–#${num(t.to)}, started ${ago(t.fromTs)}, ${num(t.sessions)} session${t.sessions === 1 ? "" : "s"}, ${num(t.perSlot)} blocks per slot.`,
+    `Reference: ${esc(t.reference.of)}, ${pct(t.reference.rate, 1)} of turns${t.reference.of === "all collators" ? "" : " (the higher of other collators and the median drawn)"}. Drawn with at least ${num(t.minExpected)} expected are flagged below ${pct(t.reference.flagBelow, 1)}.`,
+    ...(t.consistent ? [] : ["Counts don't add up to the blocks in the span, so they are approximate."]),
+    ...(t.blockMs.off ? [`Measured block time ${(t.blockMs.measured / 1000).toFixed(2)} s, configured ${t.blockMs.configured / 1000} s, so expected blocks may be off.`] : []),
+  ];
+  return `${notes.map((x) => `<p class="note">${x}</p>`).join("")}
+    <div class="table-wrap"><table><thead><tr><th>Validator</th><th class="num">Authored</th><th class="num">Expected</th><th class="num">Missed</th><th class="num">%</th></tr></thead>
+    <tbody>${rows}</tbody></table></div>
+    <p class="note">Other collators: ${num(t.others.authored)} authored of ${num(t.others.expected)} expected.</p>`;
+}
+
 function renderChain(c, ah) {
   const head = `<div><h2>${esc(c.def.name)} <span class="tag">para ${c.def.para}</span></h2>
     <span class="tag">${esc(c.def.url)}</span></div>`;
@@ -287,6 +304,7 @@ function renderChain(c, ah) {
     : `<p class="note">None seen in #${num(era.blocks[0])}–#${num(era.blocks[1])}.</p>`;
   return `<section class="panel">${head}
     <div class="section"><h3>Live state</h3>${live}</div>
+    ${l.drawn.length ? `<div class="section"><h3>Blocks vs turns since the set took over</h3>${turnsSection(c.turns)}</div>` : ""}
     <div class="section"><h3>Reports and Asset Hub credit</h3>
       <div class="table-wrap"><table><thead><tr><th>Block</th><th>Report</th><th>Credit</th></tr></thead><tbody>${rows}</tbody></table></div></div>
     <div class="section"><h3>Set arrival</h3>${evs}
